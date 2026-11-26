@@ -25,7 +25,7 @@
 
 // Version del firmware. Subir este numero en cada release (y manifest.json para
 // el instalador web). Se muestra en la pantalla de ajustes y por serie al arrancar.
-#define FW_VERSION "1.38"
+#define FW_VERSION "1.39"
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
@@ -128,6 +128,19 @@ void stepBreakout();
 void renderBreakout();
 void setBreakoutPaddleFromX(int16_t x);
 void launchBreakoutReadyBalls();
+
+// Minecart Dash: three-track swipe runner.
+struct MinecartThing { float y; uint8_t lane, kind; bool active; };
+MinecartThing minecartThings[8];
+bool minecartDashOpen = false, minecartExitTouch = false, minecartFinished = false;
+bool minecartMoved = false;
+uint32_t minecartStarted = 0, lastMinecartStep = 0, nextMinecartSpawn = 0, minecartResultUntil = 0;
+uint16_t minecartScore = 0;
+uint8_t minecartLives = 3, minecartLane = 1;
+int16_t minecartTouchX = 0, minecartTouchY = 0, minecartTouchLastX = 0, minecartTouchLastY = 0;
+void startMinecartDash();
+void stepMinecartDash();
+void renderMinecartDash();
 
 // 2048 touch puzzle.
 bool game2048Open = false, game2048ExitTouch = false, game2048Won = false;
@@ -380,7 +393,7 @@ void loop() {
   // volcado). Es la mayor carga evitable de la placa. Cada render repinta la
   // escena entera, asi que no queda nada a medias; y al quedarse lastRender
   // congelado, el primer frame tras despertar sale en el acto.
-  if (!screenOff && now - lastRender >= (uint32_t)((gameOpen || berryCatchOpen || leafCatcherOpen || game2048Open || breakoutOpen || gameMenuOpen || sackOpen) ? 85 : 100)) {
+  if (!screenOff && now - lastRender >= (uint32_t)((gameOpen || berryCatchOpen || leafCatcherOpen || game2048Open || breakoutOpen || minecartDashOpen || gameMenuOpen || sackOpen) ? 85 : 100)) {
     lastRender = now;
     render();
   }
@@ -545,6 +558,43 @@ void handleTouch() {
   int16_t x, y;
   bool pressed = touch.getPoint(&x, &y, 1) > 0;
 
+  // Minecart Dash reads one horizontal swipe to switch between three tracks.
+  if (minecartDashOpen || minecartExitTouch) {
+    if (pressed) {
+      lastInteract = millis();
+      screenOff = false;
+      if (!wasPressed) {
+        minecartTouchX = minecartTouchLastX = x;
+        minecartTouchY = minecartTouchLastY = y;
+        minecartExitTouch = y < 36 && abs(x - 150) < 38;
+      }
+      minecartTouchLastX = x;
+      minecartTouchLastY = y;
+    } else if (wasPressed) {
+      if (minecartExitTouch || minecartFinished) {
+        minecartDashOpen = false;
+        minecartExitTouch = false;
+        minecartFinished = false;
+        gameMenuOpen = true;
+      } else {
+        int dx = minecartTouchLastX - minecartTouchX;
+        int dy = minecartTouchLastY - minecartTouchY;
+        if (abs(dx) >= 30 && abs(dx) > abs(dy)) {
+          uint8_t oldLane = minecartLane;
+          if (dx > 0 && minecartLane < 2) minecartLane++;
+          else if (dx < 0 && minecartLane > 0) minecartLane--;
+          if (minecartLane != oldLane) {
+            minecartMoved = true;
+            sfxPlay(SFX_TAP);
+          }
+        }
+      }
+    }
+    if (!pressed && !wasPressed) minecartExitTouch = false;
+    wasPressed = pressed;
+    return;
+  }
+
   // Breakout drag controls the paddle; a tap launches a waiting ball.
   if (breakoutOpen || breakoutExitTouch) {
     if (pressed) {
@@ -694,7 +744,7 @@ void openClock();  // prototipo
 
 void onSwipeV(int dir) {
   if (pet.awaitingStarter()) return;  // bloqueado durante la eleccion de inicial
-  if (gameMenuOpen || gameOpen || berryCatchOpen || game2048Open || breakoutOpen || galleryOpen || kbOpen || sackOpen || pet.ceremony) return;
+  if (gameMenuOpen || gameOpen || berryCatchOpen || game2048Open || breakoutOpen || minecartDashOpen || galleryOpen || kbOpen || sackOpen || pet.ceremony) return;
   if (clockOpen) { clockOpen = false; return; }
   if (cardOpen) {
     if (dir < 0) cardOpen = false;  // arriba cierra la ficha
@@ -711,7 +761,7 @@ void onSwipeV(int dir) {
 // deslizar: dir +1 = hacia la derecha
 void onSwipe(int dir) {
   if (pet.awaitingStarter()) return;  // bloqueado durante la eleccion de inicial
-  if (gameMenuOpen || gameOpen || berryCatchOpen || game2048Open || breakoutOpen || kbOpen || clockOpen) return;
+  if (gameMenuOpen || gameOpen || berryCatchOpen || game2048Open || breakoutOpen || minecartDashOpen || kbOpen || clockOpen) return;
   if (cardOpen) {  // dentro de la ficha: cambiar entre las 4 paginas
     int p = (int)cardPage + (dir > 0 ? -1 : 1);  // izquierda avanza
     cardPage = p < 0 ? 0 : (p > 3 ? 3 : p);
@@ -799,6 +849,7 @@ void onTap(int16_t x, int16_t y) {
       else if (index == 3) startLeafCatcher();
       else if (index == 4) start2048();
       else if (index == 5) startBreakout();
+      else if (index == 6) startMinecartDash();
     }
     return;
   }
@@ -1152,6 +1203,10 @@ void render() {
   }
   if (gameMenuOpen) {
     renderGameMenu();
+    return;
+  }
+  if (minecartDashOpen) {
+    renderMinecartDash();
     return;
   }
   if (breakoutOpen) {
@@ -1662,6 +1717,178 @@ void renderBreakout() {
   gfx->flush();
 }
 
+void startMinecartDash() {
+  if (pet.isEgg() || pet.sleeping || pet.ceremony) return;
+  gameMenuOpen = false;
+  minecartDashOpen = true;
+  minecartExitTouch = minecartFinished = minecartMoved = false;
+  minecartStarted = millis();
+  lastMinecartStep = minecartStarted;
+  nextMinecartSpawn = minecartStarted + 700;
+  minecartResultUntil = 0;
+  minecartScore = 0;
+  minecartLives = 3;
+  minecartLane = 1;
+  for (auto &thing : minecartThings) thing.active = false;
+  sfxPlay(SFX_TAP);
+}
+
+void finishMinecartDash() {
+  if (minecartFinished) return;
+  minecartFinished = true;
+  minecartResultUntil = millis() + 4000;
+  for (auto &thing : minecartThings) thing.active = false;
+  pet.playResult(minecartScore > 255 ? 255 : (uint8_t)minecartScore);
+  sfxPlay(SFX_LEVEL);
+}
+
+void spawnMinecartThing() {
+  for (auto &thing : minecartThings) {
+    if (thing.active) continue;
+    thing.lane = random(3);
+    thing.kind = random(100) < 30 ? 1 : 0;  // gems; otherwise a track obstacle
+    thing.y = 96;
+    thing.active = true;
+    return;
+  }
+}
+
+void stepMinecartDash() {
+  if (minecartFinished) return;
+  uint32_t now = millis();
+  float dt = lastMinecartStep ? (now - lastMinecartStep) / 1000.0f : 0.085f;
+  if (dt > 0.20f) dt = 0.20f;
+  lastMinecartStep = now;
+  float elapsed = (now - minecartStarted) / 1000.0f;
+  float speed = 110.0f + elapsed * 1.5f;
+  if (speed > 220.0f) speed = 220.0f;
+
+  uint32_t spawnDelay = elapsed < 100.0f ? 1250 - (uint32_t)(elapsed * 6.0f) : 650;
+  if (spawnDelay < 650) spawnDelay = 650;
+  if (now >= nextMinecartSpawn) {
+    spawnMinecartThing();
+    nextMinecartSpawn = now + spawnDelay;
+  }
+
+  const int cartY = 354;
+  for (auto &thing : minecartThings) {
+    if (!thing.active) continue;
+    thing.y += speed * dt;
+    if (thing.y < cartY - 20) continue;
+
+    if (thing.lane == minecartLane) {
+      if (thing.kind == 1) {
+        minecartScore++;
+        sfxPlay(SFX_PLAY);
+      } else {
+        if (minecartLives) minecartLives--;
+        sfxPlay(SFX_DENY);
+        if (!minecartLives) {
+          thing.active = false;
+          finishMinecartDash();
+          return;
+        }
+      }
+    }
+    thing.active = false;
+  }
+}
+
+void renderMinecartDash() {
+  bool night = sceneHour() < 6 || sceneHour() >= 20;
+  uint16_t ink = night ? UI_INK_NIGHT : UI_INK;
+  const uint16_t rail = C565(0x74, 0x78, 0x83);
+  const uint16_t tie = C565(0x8d, 0x65, 0x45);
+  const uint16_t gem = C565(0x54, 0xd8, 0xe8);
+  const int laneX[3] = {143, 233, 323};
+  const int cartY = 354;
+  uint32_t now = millis();
+
+  drawGameScene();
+  if (minecartFinished && !timeLeft(minecartResultUntil)) {
+    minecartDashOpen = false;
+    minecartFinished = false;
+    gameMenuOpen = true;
+    return;
+  }
+  if (!minecartFinished) stepMinecartDash();
+
+  gfx->drawCircle(CX, CY, 211, UI_TRACK);
+  setSize(2);
+  gfx->setTextColor(ink);
+  setCur(150, 10);
+  printT("X");
+  setCur(centerX("MINECART DASH", 2), 10);
+  printT("MINECART DASH");
+
+  char score[20];
+  snprintf(score, sizeof(score), "GEMS %u", minecartScore);
+  setCur(centerX(score, 2), 39);
+  printT(score);
+  for (uint8_t i = 0; i < 3; i++) {
+    if (i < minecartLives) gfx->fillCircle(207 + i * 25, 68, 5, UI_BAR_BAD);
+    else gfx->drawCircle(207 + i * 25, 68, 5, UI_TRACK);
+  }
+
+  // Three compact tracks with scrolling sleepers to suggest forward motion.
+  for (uint8_t lane = 0; lane < 3; lane++) {
+    int left = laneX[lane] - 20, right = laneX[lane] + 20;
+    gfx->drawLine(left, 91, left, 374, rail);
+    gfx->drawLine(right, 91, right, 374, rail);
+  }
+  int tieOffset = (now / 9) % 36;
+  for (int y = 92 + tieOffset; y < 374; y += 36)
+    for (uint8_t lane = 0; lane < 3; lane++)
+      gfx->drawLine(laneX[lane] - 20, y, laneX[lane] + 20, y, tie);
+
+  for (const auto &thing : minecartThings) {
+    if (!thing.active) continue;
+    int x = laneX[thing.lane], y = (int)thing.y;
+    if (thing.kind == 1) {
+      gfx->fillTriangle(x, y - 12, x + 10, y, x, y + 12, gem);
+      gfx->fillTriangle(x, y - 12, x - 10, y, x, y + 12, UI_WHITE);
+      gfx->drawLine(x - 10, y, x, y + 12, ink);
+      gfx->drawLine(x + 10, y, x, y + 12, ink);
+    } else {
+      gfx->fillRoundRect(x - 17, y - 12, 34, 24, 4, C565(0xc4, 0x55, 0x3d));
+      gfx->drawRoundRect(x - 17, y - 12, 34, 24, 4, ink);
+      gfx->drawLine(x - 10, y - 7, x + 10, y + 7, UI_WHITE);
+      gfx->drawLine(x + 10, y - 7, x - 10, y + 7, UI_WHITE);
+    }
+  }
+
+  // Small minecart with wooden sides and visible wheels.
+  gfx->drawLine(laneX[minecartLane] - 15, cartY + 12, laneX[minecartLane] + 15, cartY + 12, rail);
+  gfx->fillRoundRect(laneX[minecartLane] - 20, cartY - 14, 40, 22, 5, C565(0x9a, 0x64, 0x3b));
+  gfx->drawRoundRect(laneX[minecartLane] - 20, cartY - 14, 40, 22, 5, ink);
+  gfx->fillRect(laneX[minecartLane] - 16, cartY - 19, 32, 5, tie);
+  gfx->fillCircle(laneX[minecartLane] - 13, cartY + 10, 5, C565(0x35, 0x3a, 0x46));
+  gfx->fillCircle(laneX[minecartLane] + 13, cartY + 10, 5, C565(0x35, 0x3a, 0x46));
+  gfx->drawCircle(laneX[minecartLane] - 13, cartY + 10, 5, UI_WHITE);
+  gfx->drawCircle(laneX[minecartLane] + 13, cartY + 10, 5, UI_WHITE);
+
+  if (!minecartMoved && !minecartFinished) {
+    setSize(1);
+    gfx->setTextColor(ink);
+    setCur(centerX("SWIPE TO SWITCH TRACKS", 1), 402);
+    printT("SWIPE TO SWITCH TRACKS");
+  }
+  if (minecartFinished) {
+    gfx->fillRoundRect(91, 176, 284, 108, 16, UI_WHITE);
+    gfx->drawRoundRect(91, 176, 284, 108, 16, ink);
+    gfx->setTextColor(ink);
+    setSize(3);
+    setCur(centerX("RUN OVER", 3), 190);
+    printT("RUN OVER");
+    setSize(2);
+    char finalScore[22];
+    snprintf(finalScore, sizeof(finalScore), "GEMS %u", minecartScore);
+    setCur(centerX(finalScore, 2), 238);
+    printT(finalScore);
+  }
+  gfx->flush();
+}
+
 void spawn2048Tile() {
   uint8_t empty[16], count = 0;
   for (uint8_t i = 0; i < 16; i++)
@@ -2100,7 +2327,7 @@ void renderGameMenu() {
     int col = i % 3, row = i / 3;
     int x = gridX + col * (cellW + colGap);
     int y = gridY + row * (cellH + rowGap);
-    bool available = i < 6;
+    bool available = i < 7;
     gfx->fillRoundRect(x, y, cellW, cellH, 12, UI_WHITE);
     gfx->drawRoundRect(x, y, cellW, cellH, 12, available ? inkColor() : UI_TRACK);
 
@@ -2141,10 +2368,18 @@ void renderGameMenu() {
       gfx->setTextColor(UI_WHITE);
       setCur(cx + 7, y + 11);
       printT("4");
-    } else {
+    } else if (i == 5) {
       gfx->drawCircle(cx, y + 20, 15, C565(0x63, 0xa7, 0x4f));
       gfx->drawLine(cx - 11, y + 26, cx + 11, y + 26, C565(0xf2, 0xb1, 0x79));
       gfx->fillCircle(cx, y + 9, 4, C565(0xf5, 0x95, 0x63));
+    } else {
+      gfx->drawLine(cx - 21, y + 31, cx + 21, y + 31, C565(0x70, 0x76, 0x83));
+      gfx->fillRoundRect(cx - 17, y + 10, 34, 19, 4, C565(0x9a, 0x64, 0x3b));
+      gfx->drawRoundRect(cx - 17, y + 10, 34, 19, 4, inkColor());
+      gfx->fillRect(cx - 13, y + 6, 26, 5, C565(0x64, 0x3e, 0x2b));
+      gfx->fillCircle(cx - 11, y + 31, 4, C565(0x35, 0x3a, 0x46));
+      gfx->fillCircle(cx + 11, y + 31, 4, C565(0x35, 0x3a, 0x46));
+      gfx->fillCircle(cx + 11, y + 9, 3, C565(0x54, 0xd8, 0xe8));
     }
 
     const char *label = i == 0 ? T(S_BALL_GAME)
@@ -2152,7 +2387,8 @@ void renderGameMenu() {
                         : i == 2 ? T(S_TRAIN_STR)
                         : i == 3 ? "Leaf Catcher"
                         : i == 4 ? "2048"
-                                 : "Breakout";
+                        : i == 5 ? "Breakout"
+                                 : "Minecart Dash";
     gfx->setTextColor(inkColor());
     setSize(1);
     setCur(centerX(label, 1), y + 47);
