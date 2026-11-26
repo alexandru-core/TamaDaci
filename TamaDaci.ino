@@ -25,7 +25,7 @@
 
 // Version del firmware. Subir este numero en cada release (y manifest.json para
 // el instalador web). Se muestra en la pantalla de ajustes y por serie al arrancar.
-#define FW_VERSION "1.39"
+#define FW_VERSION "1.40"
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
@@ -143,7 +143,7 @@ void stepMinecartDash();
 void renderMinecartDash();
 
 // 2048 touch puzzle.
-bool game2048Open = false, game2048ExitTouch = false, game2048Won = false;
+bool game2048Open = false, game2048ExitTouch = false, game2048Won = false, game2048HasSession = false;
 uint32_t game2048Board[16] = {0};
 uint32_t game2048Score = 0, game2048OverUntil = 0;
 int16_t game2048TouchX = 0, game2048TouchY = 0;
@@ -637,6 +637,7 @@ void handleTouch() {
       game2048TouchLastY = y;
     } else if (wasPressed) {
       if (game2048ExitTouch || game2048OverUntil) {
+        if (game2048OverUntil) game2048HasSession = false;  // a finished board starts fresh next time
         game2048Open = false;
         game2048ExitTouch = false;
         game2048OverUntil = 0;
@@ -1902,12 +1903,16 @@ void start2048() {
   if (pet.isEgg() || pet.sleeping || pet.ceremony) return;
   gameMenuOpen = false;
   game2048Open = true;
-  game2048ExitTouch = game2048Won = false;
-  game2048Score = 0;
-  game2048OverUntil = 0;
-  for (uint8_t i = 0; i < 16; i++) game2048Board[i] = 0;
-  spawn2048Tile();
-  spawn2048Tile();
+  game2048ExitTouch = false;
+  if (!game2048HasSession) {
+    game2048Won = false;
+    game2048Score = 0;
+    game2048OverUntil = 0;
+    for (uint8_t i = 0; i < 16; i++) game2048Board[i] = 0;
+    spawn2048Tile();
+    spawn2048Tile();
+    game2048HasSession = true;
+  }
   sfxPlay(SFX_TAP);
 }
 
@@ -2019,6 +2024,8 @@ void render2048() {
 
   if (game2048OverUntil && !timeLeft(game2048OverUntil)) {
     game2048Open = false;
+    game2048HasSession = false;
+    game2048OverUntil = 0;
     gameMenuOpen = true;
     return;
   }
